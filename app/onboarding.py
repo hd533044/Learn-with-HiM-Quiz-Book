@@ -27,8 +27,8 @@ warnings.filterwarnings("ignore", category=PTBUserWarning)
 (
     NAME, EXAM, STATE, PHONE, GENDER, DOB_YEAR, DOB_MONTH, DOB_DAY, 
     PIN_SETUP, SEC_QUESTION, SEC_ANSWER, RECOVERY_MENU, 
-    REC_SEC_ANS, REC_PHONE, REC_DOB_YEAR, REC_DOB_MONTH, REC_DOB_DAY, REC_NAME_DOB, RESET_PIN, EDIT_WARN
-) = range(20)
+    REC_SEC_ANS, REC_PHONE, REC_DOB_YEAR, REC_DOB_MONTH, REC_DOB_DAY, REC_NAME_DOB, RESET_PIN, EDIT_WARN, EDIT_PIN
+) = range(21)
 
 PRESET_SEC_QUESTIONS = [
     "🐾 What is your pet's name?",
@@ -502,8 +502,47 @@ async def edit_warn_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
         await query.edit_message_text("❌ Profile update cancelled.")
         return ConversationHandler.END
 
+    profile = get_user_profile(query.from_user.id)
+    if profile and profile.get("pin"):
+        context.user_data["login_target_user"] = profile
+        await query.edit_message_text(
+            "🔐 **SECURITY VERIFICATION REQUIRED**\n"
+            "• • • ✧ • • •\n"
+            "Please type your **4-digit PIN** in chat to unlock profile editing.\n"
+            "*(Your PIN message will be auto-deleted for privacy)*",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔑 Forgot PIN", callback_data="login_forgot_pin")]]),
+            parse_mode="Markdown"
+        )
+        return EDIT_PIN
+
     context.user_data["is_editing_profile"] = True
     await query.edit_message_text(
+        "✏️ **EDIT PROFILE SESSION (STEP 1/7)**\n\n"
+        "Please reply with your updated **Full Name** (at least 4 letters):",
+        parse_mode="Markdown"
+    )
+    return NAME
+
+
+async def edit_pin_verify_step(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    pin_input = update.message.text.strip()
+    try:
+        await update.message.delete()
+    except Exception:
+        pass
+
+    profile = get_user_profile(update.effective_user.id)
+    if not profile or pin_input != str(profile.get("pin", "")).strip():
+        await update.message.reply_text(
+            "❌ **Incorrect PIN!** Please type your 4-digit PIN again, or tap **Forgot PIN**:",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔑 Forgot PIN", callback_data="login_forgot_pin")]]),
+            parse_mode="Markdown"
+        )
+        return EDIT_PIN
+
+    context.user_data["is_editing_profile"] = True
+    await update.message.reply_text(
+        "🔓 **PIN Verified!**\n\n"
         "✏️ **EDIT PROFILE SESSION (STEP 1/7)**\n\n"
         "Please reply with your updated **Full Name** (at least 4 letters):",
         parse_mode="Markdown"
@@ -787,6 +826,10 @@ def get_onboarding_handler():
             RESET_PIN: [MessageHandler(filters.TEXT & ~filters.COMMAND, reset_pin_step)],
 
             EDIT_WARN: [CallbackQueryHandler(edit_warn_callback, pattern="^edit_confirm_")],
+            EDIT_PIN: [
+                MessageHandler(filters.TEXT & ~filters.COMMAND, edit_pin_verify_step),
+                CallbackQueryHandler(recovery_menu_callback, pattern="^login_forgot_pin$")
+            ],
             NAME: [MessageHandler(filters.TEXT & ~filters.COMMAND, name_step)],
             EXAM: [
                 CallbackQueryHandler(exam_callback, pattern="^exam_"),

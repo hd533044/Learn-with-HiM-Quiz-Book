@@ -544,30 +544,10 @@ async def inactivity_guard(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     # Track in local RAM — 0 network egress to Neon
     LOCAL_ACTIVITY_TRACKER[user_id] = now_ts
 
-    # Only ping the database if locally idle for 5+ minutes
+    # Refresh activity in background if locally idle for 5+ minutes (no user lockout)
     if diff_sec >= 300:
-        is_locked, db_diff = await asyncio.to_thread(check_and_update_inactivity, user_id)
-        if is_locked:
-            context.user_data["is_account_locked"] = True
-            context.user_data["user_keypad_pin"] = ""
-            msg = (
-                f"🔒 **ACCOUNT LOCKED DUE TO INACTIVITY** 🔒\n"
-                f"• • • ✧ • • •\n"
-                f"You were inactive for `{db_diff // 60} mins`.\n\n"
-                f"🔑 **PIN Status:** `[ _ _ _ _ ]`\n"
-                f"👉 *Tap the visual keypad below to enter your secret 4-digit PIN:*"
-            )
-            markup = build_user_keypad_markup()
-            if update.callback_query:
-                await update.callback_query.answer("🔒 Account Locked!", show_alert=True)
-                try:
-                    await update.callback_query.edit_message_text(msg, reply_markup=markup, parse_mode="Markdown")
-                except Exception:
-                    await update.callback_query.message.reply_text(msg, reply_markup=markup, parse_mode="Markdown")
-            elif update.message:
-                await update.message.reply_text(msg, reply_markup=markup, parse_mode="Markdown")
-            return False
-            
+        asyncio.create_task(asyncio.to_thread(refresh_user_activity_epoch, user_id))
+
     return True
 
 

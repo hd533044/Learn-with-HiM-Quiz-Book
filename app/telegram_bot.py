@@ -3,6 +3,7 @@ import logging
 import json
 import os
 import urllib.request
+import urllib.error
 import base64
 import asyncio
 import math
@@ -33,7 +34,8 @@ from app.database import (
     get_seen_question_ids, admin_update_user_name, get_ist_date_str,
     schedule_announcement, update_announcement_content, update_announcement_time,
     get_broadcast_deliveries, record_broadcast_delivery, create_instant_broadcast_record,
-    get_active_flash_sale, calculate_discounted_price, get_total_quizzes_attempted_count
+    get_active_flash_sale, get_cached_flash_sale, activate_user_subscription_sync,
+    calculate_discounted_price, get_total_quizzes_attempted_count
 )
 from app.onboarding import get_onboarding_handler, start_onboarding
 
@@ -415,7 +417,6 @@ def generate_razorpay_link_sync(user_id: int, plan_key: str) -> str:
         logging.error("[PAYMENT ERROR] Razorpay API keys missing.")
         return None
 
-    from app.main import get_cached_flash_sale
     active_sale = get_cached_flash_sale()
     final_price = calculate_discounted_price(plan["price"], active_sale["discount_percent"]) if active_sale else plan["price"]
 
@@ -423,14 +424,19 @@ def generate_razorpay_link_sync(user_id: int, plan_key: str) -> str:
     auth_str = f"{key_id}:{key_secret}"
     encoded_auth = base64.b64encode(auth_str.encode("ascii")).decode("ascii")
 
-    profile = get_user_profile(user_id)
-    raw_phone = str(profile.get("phone_number", "9123456789")) if profile else "9123456789"
+    profile = get_user_profile(user_id) or {}
+    raw_phone = str(profile.get("phone_number") or "9123456789")
     
     clean_phone = "".join(filter(str.isdigit, raw_phone))
     if len(clean_phone) > 10:
         clean_phone = clean_phone[-10:]
     elif len(clean_phone) < 10:
         clean_phone = "9123456789"
+
+    customer_name = str(profile.get("full_name") or "Student").strip()
+    if not customer_name:
+        customer_name = "Student"
+    customer_name = customer_name[:50]
 
     base_render_url = (os.getenv("RENDER_EXTERNAL_URL") or RENDER_EXTERNAL_URL or "https://learnwithhimquiz.onrender.com").rstrip("/")
     callback_uri = f"{base_render_url}/razorpay-webhook?user_id={user_id}&plan_key={plan_key}&final_price={final_price}"
@@ -440,13 +446,13 @@ def generate_razorpay_link_sync(user_id: int, plan_key: str) -> str:
         desc += f" ({int(float(active_sale['discount_percent']))}% OFF - {active_sale['sale_name']})"
 
     payload = {
-        "amount": int(final_price * 100),
+        "amount": max(100, int(final_price * 100)),
         "currency": "INR",
         "accept_partial": False,
-        "description": desc,
+        "description": desc[:255],
         "customer": {
-            "name": profile.get("full_name", "Student") if profile else "Student",
-            "contact": clean_phone,
+            "name": customer_name,
+            "contact": f"+91{clean_phone}",
             "email": f"user{user_id}@gmail.com"
         },
         "notes": {
@@ -454,7 +460,7 @@ def generate_razorpay_link_sync(user_id: int, plan_key: str) -> str:
             "plan_key": str(plan_key),
             "original_price": str(plan["price"]),
             "amount_paid": str(final_price),
-            "sale_applied": active_sale["sale_name"] if active_sale else "NONE"
+            "sale_applied": str(active_sale.get("sale_name") or "NONE") if active_sale else "NONE"
         },
         "callback_url": callback_uri,
         "callback_method": "get"
@@ -466,7 +472,7 @@ def generate_razorpay_link_sync(user_id: int, plan_key: str) -> str:
     req.add_header("Content-Type", "application/json")
 
     try:
-        with urllib.request.urlopen(req, timeout=12) as response:
+        with urllib.request.urlopen(req, timeout=15) as response:
             res_body = response.read().decode("utf-8")
             res_json = json.loads(res_body)
             if response.status in (200, 201) and "short_url" in res_json:
@@ -474,6 +480,10 @@ def generate_razorpay_link_sync(user_id: int, plan_key: str) -> str:
             else:
                 logging.error(f"[RAZORPAY FAIL] Status: {response.status}, Body: {res_body}")
                 return None
+    except urllib.error.HTTPError as http_err:
+        err_body = http_err.read().decode("utf-8", errors="ignore")
+        logging.error(f"[RAZORPAY HTTP ERROR] Status: {http_err.code}, Body: {err_body}")
+        return None
     except Exception as e:
         logging.error(f"[RAZORPAY EXCEPTION] {e}")
         return None
@@ -856,11 +866,7 @@ async def plans_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     asyncio.create_task(asyncio.to_thread(log_user_activity_time, user.id, 10))
     profile = await fetch_user_profile_fast(user.id)
 
-    try:
-        from app.main import get_cached_flash_sale
-        active_sale = get_cached_flash_sale()
-    except Exception:
-        active_sale = await asyncio.to_thread(get_active_flash_sale)
+    active_sale = await asyncio.to_thread(get_cached_flash_sale)
 
     keyboard = []
     if profile and not profile.get("demo_used"):
@@ -919,14 +925,12 @@ async def plans_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def handle_buy_plan_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
-    await query.answer()
-
     user_id = query.from_user.id
     plan_key = query.data.replace("buy_plan_", "")
     plan_info = PLAN_TIERS.get(plan_key)
 
     if not plan_info:
-        await query.message.reply_text("⚠️ Invalid plan selected.")
+        await query.answer("⚠️ Invalid plan selected.", show_alert=True)
         return
 
     profile = await fetch_user_profile_fast(user_id)
@@ -937,26 +941,33 @@ async def handle_buy_plan_callback(update: Update, context: ContextTypes.DEFAULT
             await plans_command(update, context)
             return
 
+        await query.answer()
         try:
-            from app.main import activate_user_subscription
-            await activate_user_subscription(user_id, plan_key, payment_id="FREE_DEMO", amount_paid=0)
+            ok = await asyncio.to_thread(activate_user_subscription_sync, user_id, plan_key, "FREE_DEMO", 0)
+            if ok:
+                PROFILE_CACHE.pop(user_id, None)
         except Exception as e:
             logger.error(f"[FREE DEMO ACTIVATION ERROR] {e}")
 
-        await query.edit_message_text(
+        demo_msg = (
             f"🎉 **FREE DEMO TRIAL ACTIVATED!** 🎉\n\n"
             f"🎁 **Duration:** 2 Days Access\n"
             f"⚡ **Daily Limit:** 20 Questions / Day\n\n"
-            f"Start practicing now with **/quiz**!",
-            parse_mode="Markdown"
+            f"Start practicing now with **/quiz**!"
         )
+        demo_kb = InlineKeyboardMarkup([[InlineKeyboardButton("🚀 Launch Quiz", callback_data="cmd_quiz")]])
+        try:
+            await query.edit_message_text(demo_msg, reply_markup=demo_kb, parse_mode="Markdown")
+        except Exception:
+            await query.message.reply_text(demo_msg, reply_markup=demo_kb, parse_mode="Markdown")
         return
 
-    from app.main import get_cached_flash_sale
-    active_sale = get_cached_flash_sale()
+    await query.answer("⏳ Generating Razorpay payment link...")
+
+    active_sale = await asyncio.to_thread(get_cached_flash_sale)
     charge_price = calculate_discounted_price(plan_info["price"], active_sale["discount_percent"]) if active_sale else plan_info["price"]
 
-    payment_url = generate_razorpay_link_sync(user_id, plan_key)
+    payment_url = await asyncio.to_thread(generate_razorpay_link_sync, user_id, plan_key)
 
     if payment_url:
         keyboard = [
@@ -967,7 +978,7 @@ async def handle_buy_plan_callback(update: Update, context: ContextTypes.DEFAULT
 
         if active_sale:
             price_details = (
-                f"💰 **Original Price:** ~₹{plan_info['price']}~\n"
+                f"💰 **Original Price:** ₹{plan_info['price']}\n"
                 f"🔥 **Sale Discount ({int(float(active_sale['discount_percent']))}% OFF):** -₹{plan_info['price'] - charge_price}\n"
                 f"✨ **Final Amount Payable:** **₹{charge_price} INR**"
             )
@@ -980,11 +991,26 @@ async def handle_buy_plan_callback(update: Update, context: ContextTypes.DEFAULT
             f"{price_details}\n"
             f"📅 **Validity:** {plan_info['days']} Days\n"
             f"⚡ **Daily Limit:** {plan_info['daily_limit']} Questions/Day\n\n"
-            f"Tap **💳 Pay Now** below to complete payment via UPI, GPay, PhonePe, or Cards."
+            f"Tap **💳 Pay via Razorpay** below to complete payment via UPI, GPay, PhonePe, or Cards."
         )
-        await query.edit_message_text(msg, reply_markup=InlineKeyboardMarkup(keyboard), parse_mode="Markdown")
+        try:
+            await query.edit_message_text(msg, reply_markup=InlineKeyboardMarkup(keyboard), parse_mode="Markdown")
+        except Exception:
+            try:
+                await query.message.reply_text(msg, reply_markup=InlineKeyboardMarkup(keyboard), parse_mode="Markdown")
+            except Exception:
+                await query.message.reply_text(msg.replace("**", ""), reply_markup=InlineKeyboardMarkup(keyboard))
     else:
-        await query.message.reply_text("⚠️ Unable to generate payment link. Please try again or message admin.")
+        err_kb = InlineKeyboardMarkup([
+            [InlineKeyboardButton("🔄 Try Again", callback_data=f"buy_plan_{plan_key}")],
+            [InlineKeyboardButton("🔙 Back to Plans", callback_data="cmd_plans")],
+            [InlineKeyboardButton("💬 Message Admin", callback_data="cmd_askadmin")]
+        ])
+        err_msg = "⚠️ Unable to generate payment link right now. Please try again or contact Admin via /askadmin."
+        try:
+            await query.edit_message_text(err_msg, reply_markup=err_kb)
+        except Exception:
+            await query.message.reply_text(err_msg, reply_markup=err_kb)
 
 
 async def pdfreport_command(update: Update, context: ContextTypes.DEFAULT_TYPE):

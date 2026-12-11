@@ -225,6 +225,7 @@ async def launch_booster_menu(update: Update, context: ContextTypes.DEFAULT_TYPE
         "Select your calculation training drill below:"
     )
     if update.callback_query:
+        await update.callback_query.answer()
         await update.callback_query.edit_message_text(msg, reply_markup=InlineKeyboardMarkup(keyboard), parse_mode="Markdown")
     else:
         await update.message.reply_text(msg, reply_markup=InlineKeyboardMarkup(keyboard), parse_mode="Markdown")
@@ -232,6 +233,7 @@ async def launch_booster_menu(update: Update, context: ContextTypes.DEFAULT_TYPE
 
 async def booster_operation_difficulty_selector(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
+    await query.answer()
     op_type = query.data.replace("bop_", "")
     context.user_data["bop_type"] = op_type
 
@@ -251,6 +253,7 @@ async def booster_operation_difficulty_selector(update: Update, context: Context
 
 
 async def booster_steps_selector(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.callback_query.answer()
     keyboard = [
         [InlineKeyboardButton("5️⃣ 5 Steps", callback_data="bstep_5"), InlineKeyboardButton("🔟 10 Steps", callback_data="bstep_10")],
         [InlineKeyboardButton("1️⃣5️⃣ 15 Steps", callback_data="bstep_15"), InlineKeyboardButton("2️⃣0️⃣ 20 Steps", callback_data="bstep_20")],
@@ -264,6 +267,7 @@ async def booster_steps_selector(update: Update, context: ContextTypes.DEFAULT_T
 
 
 async def booster_mode_selector(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.callback_query.answer()
     steps = int(update.callback_query.data.replace("bstep_", ""))
     context.user_data["booster_steps"] = steps
 
@@ -1294,6 +1298,7 @@ async def quiz_extended_router(update: Update, context: ContextTypes.DEFAULT_TYP
     elif data.startswith("bop_"):
         await booster_operation_difficulty_selector(update, context)
     elif data.startswith("bopdiff_"):
+        await update.callback_query.answer()
         parts = data.split("_")
         op_type = parts[1]
         difficulty = parts[2]
@@ -1316,6 +1321,7 @@ async def quiz_extended_router(update: Update, context: ContextTypes.DEFAULT_TYP
     elif data.startswith("bmode_"):
         await start_mental_booster_chain(update, context)
     elif data.startswith("booster_static_"):
+        await update.callback_query.answer()
         cat = data.replace("booster_static_", "")
         qs = generate_static_recall_questions(cat, count=10)
         await start_quiz_session(

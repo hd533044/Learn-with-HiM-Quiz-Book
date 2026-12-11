@@ -27,7 +27,8 @@ from app.config import (
 from app.database import (
     sync_user_json_profile, get_ist_timestamp_str, get_db, release_db, get_user_profile,
     fetch_pending_announcements, update_announcement_status, get_all_users, record_broadcast_delivery,
-    get_active_flash_sale, calculate_discounted_price, get_user_by_phone, infer_plan_key_from_amount,
+    get_active_flash_sale, get_cached_flash_sale, activate_user_subscription_sync,
+    calculate_discounted_price, get_user_by_phone, infer_plan_key_from_amount,
     auto_sync_uncredited_paid_users, clean_decimals
 )
 from app.pdf_generator import generate_payment_invoice_pdf
@@ -52,8 +53,6 @@ if HAS_RAZORPAY and RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET:
 bot_app_instance = None
 SENT_EXPIRY_REMINDERS = set()
 
-# In-memory short cache for flash sales to prevent repetitive database egress
-FLASH_SALE_CACHE = {"data": None, "cached_at": 0}
 NEXT_ANNOUNCEMENT_TIMESTAMP = 0  # In-memory epoch of the nearest scheduled post
 
 
@@ -62,89 +61,11 @@ def update_next_announcement_cache(epoch_ts: int):
     NEXT_ANNOUNCEMENT_TIMESTAMP = epoch_ts
 
 
-def get_cached_flash_sale():
-    now_ts = asyncio.get_event_loop().time()
-    if now_ts - FLASH_SALE_CACHE["cached_at"] < 300:  # 5-minute memory cache
-        return FLASH_SALE_CACHE["data"]
-    try:
-        sale = get_active_flash_sale()
-        FLASH_SALE_CACHE["data"] = sale
-        FLASH_SALE_CACHE["cached_at"] = now_ts
-        return sale
-    except Exception:
-        return FLASH_SALE_CACHE["data"]
-
-
 async def activate_user_subscription(user_id: int, plan_key: str, payment_id: str = "OFFICIAL_SUBSCRIBED", amount_paid: float = None):
-    if not plan_key or plan_key not in PLAN_TIERS:
-        logging.error(f"[SECURITY BLOCKED] Invalid/fake plan key attempted: '{plan_key}' for user {user_id}")
-        return False
-
-    pid_str = str(payment_id).strip()
-    if not (pid_str.startswith("pay_") or pid_str.startswith("ADMIN_GRANT_") or pid_str == "FREE_DEMO"):
-        logging.error(f"[SECURITY BLOCKED] Invalid/fake payment_id format rejected: '{payment_id}' for user {user_id}")
-        return False
-
-    plan = PLAN_TIERS[plan_key]
-
-    ist = pytz.timezone("Asia/Kolkata")
-    now = datetime.now(ist)
-    
-    expiry_dt = now + timedelta(days=plan["days"])
-    expiry_str = expiry_dt.strftime("%Y-%m-%d %H:%M:%S IST")
-    payment_time_str = now.strftime("%d %b %Y, %I:%M %p IST")
-
-    profile = get_user_profile(user_id) or {}
-    current_bal = profile.get("paid_question_balance", 0) or 0
-    new_bal = current_bal + plan["daily_limit"]
-
-    actual_charged_amount = amount_paid if amount_paid is not None else plan["price"]
-
-    conn = None
-    try:
-        conn = get_db()
-        cursor = conn.cursor()
-        
-        cursor.execute(
-            """
-            UPDATE users 
-            SET paid_question_balance = %s, 
-                vip_pass_expiry = %s, 
-                payment_id = %s, 
-                payment_timestamp = %s, 
-                demo_used = 1 
-            WHERE user_id = %s
-            """,
-            (new_bal, expiry_str, pid_str, payment_time_str, user_id)
-        )
-
-        cursor.execute(
-            """
-            INSERT INTO payment_transactions 
-            (user_id, payment_id, plan_key, plan_name, amount_paid, daily_quota, validity_days, created_at, expiry_at)
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
-            ON CONFLICT (payment_id) DO UPDATE SET
-                amount_paid = EXCLUDED.amount_paid,
-                expiry_at = EXCLUDED.expiry_at
-            """,
-            (user_id, pid_str, plan_key, plan["name"], actual_charged_amount, plan["daily_limit"], plan["days"], payment_time_str, expiry_str)
-        )
-
-        conn.commit()
-        cursor.close()
-        release_db(conn)
-
+    ok = await asyncio.to_thread(activate_user_subscription_sync, user_id, plan_key, payment_id, amount_paid)
+    if ok:
         PROFILE_CACHE.pop(user_id, None)
-        sync_user_json_profile(user_id)
-        
-        logging.info(f"[SUCCESS] Activated and stacked plan {plan_key} for User ID: {user_id}. New Quota: {new_bal}, Paid: ₹{actual_charged_amount}")
-        return True
-    except Exception as e:
-        if conn:
-            conn.rollback()
-            release_db(conn)
-        logging.error(f"[DATABASE ERROR] Failed activating plan for user {user_id}: {e}")
-        return False
+    return ok
 
 
 async def send_payment_invoice_telegram(user_id: int, plan_key: str, payment_id: str = "OFFICIAL_SUBSCRIBED", amount_paid: float = None):
@@ -578,10 +499,30 @@ async def handle_razorpay_callback_get(request):
                 if notes.get("user_id"): raw_user_id = notes.get("user_id")
                 if notes.get("plan_key"): plan_key = notes.get("plan_key")
                 if not raw_user_id and p_data.get("contact"):
-                    u_m = get_user_by_phone(p_data.get("contact"))
+                    u_m = await asyncio.to_thread(get_user_by_phone, p_data.get("contact"))
                     if u_m: raw_user_id = u_m["user_id"]
         except Exception as e:
             logging.error(f"[CALLBACK REST VERIFY ERROR] {e}")
+
+    if not is_verified and RAZORPAY_KEY_SECRET and params.get("razorpay_signature") and params.get("razorpay_payment_link_id"):
+        try:
+            sig_payload = "|".join([
+                str(params.get("razorpay_payment_link_id", "")),
+                str(params.get("razorpay_payment_link_reference_id", "")),
+                str(params.get("razorpay_payment_link_status", "")),
+                str(razorpay_payment_id)
+            ])
+            expected_cb_sig = hmac.new(
+                RAZORPAY_KEY_SECRET.encode("utf-8"),
+                sig_payload.encode("utf-8"),
+                hashlib.sha256
+            ).hexdigest()
+            if hmac.compare_digest(expected_cb_sig, str(params.get("razorpay_signature"))) and params.get("razorpay_payment_link_status") == "paid":
+                is_verified = True
+                if params.get("final_price"):
+                    charged_amt = float(params.get("final_price"))
+        except Exception as sig_err:
+            logging.error(f"[CALLBACK SIG VERIFY ERROR] {sig_err}")
 
     if (not plan_key or plan_key not in PLAN_TIERS) and charged_amt:
         plan_key = infer_plan_key_from_amount(charged_amt)
@@ -638,6 +579,7 @@ async def handle_razorpay_webhook(request):
             ).hexdigest()
             if not hmac.compare_digest(expected_signature, signature):
                 logging.warning("[WEBHOOK] Signature mismatch detected.")
+                return web.Response(status=403, text="Invalid Webhook Signature")
 
         data = json.loads(body)
         event = data.get("event")
@@ -663,7 +605,7 @@ async def handle_razorpay_webhook(request):
         if not user_id:
             contact = payment_entity.get("contact") or payment_link_entity.get("customer", {}).get("contact")
             if contact:
-                user_match = get_user_by_phone(contact)
+                user_match = await asyncio.to_thread(get_user_by_phone, contact)
                 if user_match:
                     user_id = user_match["user_id"]
 

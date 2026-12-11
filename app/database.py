@@ -1,6 +1,7 @@
 import json
 import os
 import logging
+import time
 from datetime import datetime, timedelta
 import pytz
 import psycopg2
@@ -118,8 +119,6 @@ def infer_plan_key_from_amount(amount: float) -> str:
         elif amt in (15.0, 12.0, 11.0, 13.0):
             return "GOLD"
         elif amt in (20.0, 16.0, 17.0, 18.0):
-            if amt == 20.0:
-                return "LEARNWITHHIM"
             return "DIAMOND"
         elif amt in (25.0,):
             return "LEARNWITHHIM"
@@ -583,21 +582,6 @@ def record_quiz_like(user_id: int, quiz_attempt_id: int = 0) -> tuple[bool, int]
         conn.rollback()
         logger.error(f"[RECORD QUIZ LIKE ERROR] {e}")
         return False, 0
-    finally:
-        cursor.close()
-        release_db(conn)
-
-def get_total_quizzes_attempted_count() -> int:
-    """Returns the total number of quizzes/mocks attempted on the platform across all users."""
-    conn = get_db()
-    cursor = conn.cursor()
-    try:
-        cursor.execute("SELECT COUNT(*) FROM quiz_attempts;")
-        res = cursor.fetchone()
-        return res[0] if res else 0
-    except Exception as e:
-        logger.error(f"[GET TOTAL QUIZZES ATTEMPTED ERROR] {e}")
-        return 0
     finally:
         cursor.close()
         release_db(conn)
@@ -1087,7 +1071,7 @@ def get_user_profile(user_id):
 
     u_dict = clean_decimals(dict(row))
 
-    if u_dict.get("paid_question_balance", 0) <= DAILY_QUESTION_LIMIT or not u_dict.get("vip_pass_expiry"):
+    if (u_dict.get("paid_question_balance") or 0) <= DAILY_QUESTION_LIMIT or not u_dict.get("vip_pass_expiry"):
         restored = recalculate_and_restore_user_plans(user_id)
         if restored.get("updated") and restored.get("has_paid_plan"):
             conn = get_db()
@@ -1320,6 +1304,24 @@ def clear_paused_quiz_state(user_id: int):
     cursor.close()
     release_db(conn)
 
+FLASH_SALE_CACHE = {"data": None, "cached_at": 0.0}
+
+def invalidate_flash_sale_cache():
+    FLASH_SALE_CACHE["data"] = None
+    FLASH_SALE_CACHE["cached_at"] = 0.0
+
+def get_cached_flash_sale():
+    now_ts = time.time()
+    if now_ts - FLASH_SALE_CACHE["cached_at"] < 300:
+        return FLASH_SALE_CACHE["data"]
+    try:
+        sale = get_active_flash_sale()
+        FLASH_SALE_CACHE["data"] = sale
+        FLASH_SALE_CACHE["cached_at"] = now_ts
+        return sale
+    except Exception:
+        return FLASH_SALE_CACHE["data"]
+
 def create_flash_sale(sale_name: str, discount_percent: float, valid_until: datetime, created_by: int) -> dict:
     conn = get_db()
     cursor = conn.cursor(cursor_factory=RealDictCursor)
@@ -1333,6 +1335,7 @@ def create_flash_sale(sale_name: str, discount_percent: float, valid_until: date
         """, (sale_name.strip(), float(discount_percent), now_dt, valid_until, created_by))
         row = cursor.fetchone()
         conn.commit()
+        invalidate_flash_sale_cache()
         res = clean_decimals(dict(row)) if row else {}
         if res.get("discount_percent") is not None:
             res["discount_percent"] = float(res["discount_percent"])
@@ -1377,6 +1380,7 @@ def stop_active_flash_sale() -> bool:
     try:
         cursor.execute("UPDATE flash_sales SET is_active = FALSE WHERE is_active = TRUE;")
         conn.commit()
+        invalidate_flash_sale_cache()
         return True
     except Exception as e:
         conn.rollback()
@@ -1698,3 +1702,67 @@ def bulk_extend_segment_validity(segment_type: str, days_to_add: int) -> dict:
     finally:
         cursor.close()
         release_db(conn)
+
+def activate_user_subscription_sync(user_id: int, plan_key: str, payment_id: str = "OFFICIAL_SUBSCRIBED", amount_paid: float = None) -> bool:
+    if not plan_key or plan_key not in PLAN_TIERS:
+        logger.error(f"[SECURITY BLOCKED] Invalid/fake plan key attempted: '{plan_key}' for user {user_id}")
+        return False
+
+    pid_str = str(payment_id).strip()
+    if not (pid_str.startswith("pay_") or pid_str.startswith("ADMIN_GRANT_") or pid_str == "FREE_DEMO"):
+        logger.error(f"[SECURITY BLOCKED] Invalid/fake payment_id format rejected: '{payment_id}' for user {user_id}")
+        return False
+
+    plan = PLAN_TIERS[plan_key]
+    now = datetime.now(IST)
+    expiry_dt = now + timedelta(days=plan["days"])
+    expiry_str = expiry_dt.strftime("%Y-%m-%d %H:%M:%S IST")
+    payment_time_str = now.strftime("%d %b %Y, %I:%M %p IST")
+
+    profile = get_user_profile(user_id) or {}
+    current_bal = int(profile.get("paid_question_balance") or 0)
+    new_bal = current_bal + plan["daily_limit"]
+    actual_charged_amount = amount_paid if amount_paid is not None else plan["price"]
+
+    conn = None
+    try:
+        conn = get_db()
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            UPDATE users 
+            SET paid_question_balance = %s, 
+                vip_pass_expiry = %s, 
+                payment_id = %s, 
+                payment_timestamp = %s, 
+                demo_used = 1 
+            WHERE user_id = %s
+            """,
+            (new_bal, expiry_str, pid_str, payment_time_str, user_id)
+        )
+        cursor.execute(
+            """
+            INSERT INTO payment_transactions 
+            (user_id, payment_id, plan_key, plan_name, amount_paid, daily_quota, validity_days, created_at, expiry_at)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+            ON CONFLICT (payment_id) DO UPDATE SET
+                amount_paid = EXCLUDED.amount_paid,
+                expiry_at = EXCLUDED.expiry_at
+            """,
+            (user_id, pid_str, plan_key, plan["name"], actual_charged_amount, plan["daily_limit"], plan["days"], payment_time_str, expiry_str)
+        )
+        conn.commit()
+        cursor.close()
+        release_db(conn)
+        sync_user_json_profile(user_id)
+        logger.info(f"[SUCCESS] Activated and stacked plan {plan_key} for User ID: {user_id}. New Quota: {new_bal}, Paid: ₹{actual_charged_amount}")
+        return True
+    except Exception as e:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            release_db(conn)
+        logger.error(f"[DATABASE ERROR] Failed activating plan for user {user_id}: {e}")
+        return False

@@ -802,30 +802,53 @@ async def myplan_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     expiry = profile.get("vip_pass_expiry") or "N/A"
 
     history_plans = await asyncio.to_thread(get_user_active_plans_history, user.id)
-    
-    plans_text = ""
-    if history_plans:
-        plans_text = "\n📦 **ACTIVE PACKS BREAKDOWN:**\n"
-        for idx, hp in enumerate(history_plans, start=1):
-            p_exp = hp.get('expiry_at')
-            if not p_exp or p_exp == 'Active':
-                created_str = hp.get('created_at', '')
-                try:
-                    c_dt = datetime.strptime(created_str, "%d %b %Y, %I:%M %p IST")
-                    v_days = hp.get('validity_days', 7)
-                    calc_exp = c_dt + timedelta(days=v_days)
-                    p_exp = calc_exp.strftime("%Y-%m-%d %H:%M:%S IST")
-                except Exception:
-                    p_exp = expiry
+    ist_tz = pytz.timezone("Asia/Kolkata")
+    now_ist_dt = datetime.now(ist_tz)
+    active_packs = []
+    expired_packs_count = 0
 
+    for hp in history_plans:
+        p_exp = hp.get('expiry_at')
+        if not p_exp or p_exp == 'Active':
+            created_str = hp.get('created_at', '')
+            try:
+                c_dt = datetime.strptime(created_str, "%d %b %Y, %I:%M %p IST")
+                v_days = hp.get('validity_days', 7)
+                calc_exp = c_dt + timedelta(days=v_days)
+                p_exp = calc_exp.strftime("%Y-%m-%d %H:%M:%S IST")
+            except Exception:
+                p_exp = expiry
+
+        is_pack_active = False
+        if p_exp and p_exp != "N/A":
+            try:
+                p_exp_dt = datetime.strptime(str(p_exp).replace(" IST", "").strip(), "%Y-%m-%d %H:%M:%S")
+                p_exp_dt = ist_tz.localize(p_exp_dt) if p_exp_dt.tzinfo is None else p_exp_dt
+                if p_exp_dt > now_ist_dt:
+                    is_pack_active = True
+            except Exception:
+                pass
+
+        hp["_resolved_expiry"] = p_exp
+        if is_pack_active:
+            active_packs.append(hp)
+        else:
+            expired_packs_count += 1
+
+    plans_text = ""
+    if active_packs:
+        plans_text = "\n📦 **ACTIVE PACKS BREAKDOWN:**\n"
+        for idx, hp in enumerate(active_packs, start=1):
             plans_text += (
                 f" {idx}. **{hp['plan_name']}** (`₹{hp['amount_paid']}`)\n"
                 f"    👉 Quota: `+{hp['daily_quota']} Qs` | Txn ID: `{hp['payment_id']}`\n"
                 f"    📅 Date: `{hp['created_at']}`\n"
-                f"    ⏳ Expiry: `{p_exp}`\n"
+                f"    ⏳ Expiry: `{hp['_resolved_expiry']}`\n"
             )
     else:
         plans_text = f"\n📦 **ACTIVE PACKS BREAKDOWN:**\n • `{active_plan_name}`\n"
+    if expired_packs_count > 0:
+        plans_text += f"\n📜 *Past Expired Packs:* `{expired_packs_count}`\n"
 
     gift_line = f"🎁 **Same-Day Gift Boost:** `+{temp_bonus} Qs (Today Only)`\n" if temp_bonus > 0 else ""
     msg = (

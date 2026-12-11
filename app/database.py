@@ -236,6 +236,29 @@ def recalculate_and_restore_user_plans(user_id: int) -> dict:
                 "plan_name": plan_name
             }
         else:
+            # If user's vip_pass_expiry has expired and they still have stale >0 balance, reset to 0
+            curr_exp_str = user_curr.get("vip_pass_expiry")
+            curr_bal = int(user_curr.get("paid_question_balance") or 0)
+            is_expired = False
+            if curr_exp_str:
+                try:
+                    clean_exp = str(curr_exp_str).replace(" IST", "").strip()
+                    exp_dt_chk = datetime.strptime(clean_exp, "%Y-%m-%d %H:%M:%S")
+                    exp_dt_chk = IST.localize(exp_dt_chk) if exp_dt_chk.tzinfo is None else exp_dt_chk
+                    if exp_dt_chk <= now_ist:
+                        is_expired = True
+                except Exception:
+                    pass
+            if is_expired and curr_bal > 0:
+                cursor.execute("UPDATE users SET paid_question_balance = 0 WHERE user_id = %s", (user_id,))
+                conn.commit()
+                return {
+                    "updated": True,
+                    "has_paid_plan": False,
+                    "quota": DAILY_QUESTION_LIMIT,
+                    "expiry_str": None,
+                    "remaining_days": 0
+                }
             return {
                 "updated": False,
                 "has_paid_plan": False,
@@ -1071,7 +1094,18 @@ def get_user_profile(user_id):
 
     u_dict = clean_decimals(dict(row))
 
-    if (u_dict.get("paid_question_balance") or 0) <= DAILY_QUESTION_LIMIT or not u_dict.get("vip_pass_expiry"):
+    is_pass_expired = False
+    if u_dict.get("vip_pass_expiry"):
+        try:
+            clean_exp = str(u_dict.get("vip_pass_expiry")).replace(" IST", "").strip()
+            exp_dt_chk = datetime.strptime(clean_exp, "%Y-%m-%d %H:%M:%S")
+            exp_dt_chk = IST.localize(exp_dt_chk) if exp_dt_chk.tzinfo is None else exp_dt_chk
+            if exp_dt_chk <= datetime.now(IST):
+                is_pass_expired = True
+        except Exception:
+            pass
+
+    if (u_dict.get("paid_question_balance") or 0) <= DAILY_QUESTION_LIMIT or not u_dict.get("vip_pass_expiry") or is_pass_expired:
         restored = recalculate_and_restore_user_plans(user_id)
         if restored.get("updated") and restored.get("has_paid_plan"):
             conn = get_db()
@@ -1720,8 +1754,23 @@ def activate_user_subscription_sync(user_id: int, plan_key: str, payment_id: str
     payment_time_str = now.strftime("%d %b %Y, %I:%M %p IST")
 
     profile = get_user_profile(user_id) or {}
-    current_bal = int(profile.get("paid_question_balance") or 0)
-    new_bal = current_bal + plan["daily_limit"]
+    raw_bal = int(profile.get("paid_question_balance") or 0)
+    current_active_bal = 0
+    existing_exp_str = profile.get("vip_pass_expiry")
+    if existing_exp_str and raw_bal > 0:
+        try:
+            clean_exp = str(existing_exp_str).replace(" IST", "").strip()
+            existing_exp_dt = datetime.strptime(clean_exp, "%Y-%m-%d %H:%M:%S")
+            existing_exp_dt = IST.localize(existing_exp_dt) if existing_exp_dt.tzinfo is None else existing_exp_dt
+            if existing_exp_dt > now:
+                current_active_bal = raw_bal
+        except Exception:
+            current_active_bal = 0
+
+    if plan_key == "FREE_DEMO":
+        new_bal = plan["daily_limit"]
+    else:
+        new_bal = current_active_bal + plan["daily_limit"]
     actual_charged_amount = amount_paid if amount_paid is not None else plan["price"]
 
     conn = None

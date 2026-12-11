@@ -686,8 +686,19 @@ async def admin_execute_grant_callback(update: Update, context: ContextTypes.DEF
     payment_id = f"ADMIN_GRANT_{int(time.time())}"
 
     profile = get_user_profile(target_uid) or {}
-    current_bal = safe_int_uid(profile.get("paid_question_balance"))
-    new_bal = current_bal + plan["daily_limit"]
+    raw_bal = safe_int_uid(profile.get("paid_question_balance"))
+    current_active_bal = 0
+    existing_exp_str = profile.get("vip_pass_expiry")
+    if existing_exp_str and raw_bal > 0:
+        try:
+            clean_exp = str(existing_exp_str).replace(" IST", "").strip()
+            existing_exp_dt = datetime.strptime(clean_exp, "%Y-%m-%d %H:%M:%S")
+            existing_exp_dt = ist.localize(existing_exp_dt) if existing_exp_dt.tzinfo is None else existing_exp_dt
+            if existing_exp_dt > now:
+                current_active_bal = raw_bal
+        except Exception:
+            current_active_bal = 0
+    new_bal = current_active_bal + plan["daily_limit"]
 
     conn = None
     try:
